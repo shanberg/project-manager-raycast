@@ -1,0 +1,567 @@
+import { useState } from "react";
+import path from "path";
+import { readFile } from "fs/promises";
+import {
+  Action,
+  ActionPanel,
+  getPreferenceValues,
+  Icon,
+  List,
+  open,
+  showToast,
+  Toast,
+} from "@raycast/api";
+import { useCachedPromise } from "@raycast/utils";
+import {
+  getNotesPath,
+  parseNotes,
+  parseTodos,
+  resolveNotesPath,
+  toggleAllTodosInFile,
+  toggleTodoInFile,
+} from "@shanberg/project-manager/notes";
+import type { Todo } from "@shanberg/project-manager/notes";
+import { runPmWithPrefs } from "./lib/pm";
+import { recordRecentProject, projectKey } from "./lib/recent-projects";
+import { setFocusedProject } from "./lib/focused-project";
+import type { PreferenceValues } from "./lib/types";
+import AddLinkForm from "./add-link-form";
+import AddSessionNoteForm from "./add-session-note-form";
+import AddTodoForm from "./add-todo-form";
+import EditNotesSectionForm from "./edit-notes-section-form";
+import EditGoalsForm from "./edit-goals-form";
+import EditLearningsForm from "./edit-learnings-form";
+import { getObsidianUri, hasSrcDir, buildObsidianOptions, ensureTodaySession } from "./lib/utils";
+
+function truncateSubtitle(s: string, max = 40): string {
+  return s ? s.slice(0, max) + (s.length > max ? "…" : "") : "Empty";
+}
+
+function sectionDetail(content: string, emptyLabel: string) {
+  const markdown = content.trim() ? content : `_${emptyLabel}_`;
+  return <List.Item.Detail markdown={markdown} />;
+}
+
+interface Props {
+  projectName: string;
+  basePath: string;
+}
+
+type TodoFilter = "all" | "open" | "done";
+type TodoViewMode = "next" | "all";
+
+export default function ProjectView({ projectName, basePath }: Props) {
+  const prefs = getPreferenceValues<PreferenceValues>();
+  const projectPath = path.join(basePath, projectName);
+  const [viewMode, setViewMode] = useState<TodoViewMode>("next");
+  const [todoFilter, setTodoFilter] = useState<TodoFilter>("all");
+
+  const { data, isLoading, revalidate, mutate } = useCachedPromise(
+    async () => {
+      const notesPath = await resolveNotesPath(projectPath);
+      if (!notesPath) return { notes: null, todos: [], notesPath: null };
+      const content = await readFile(notesPath, "utf-8");
+      const notes = parseNotes(content);
+      const todos = parseTodos(notes);
+      return { notes, todos, notesPath };
+    },
+    [projectPath],
+    { keepPreviousData: true }
+  );
+
+  const { notes, todos, notesPath } = data ?? {
+    notes: null,
+    todos: [],
+    notesPath: null,
+  };
+
+  const sessionOrder: string[] = [];
+  const seen = new Set<string>();
+  for (const t of todos) {
+    if (!seen.has(t.context)) {
+      seen.add(t.context);
+      sessionOrder.push(t.context);
+    }
+  }
+  const bySession = new Map<string, Todo[]>();
+  for (const t of todos) {
+    const list = bySession.get(t.context) ?? [];
+    list.push(t);
+    bySession.set(t.context, list);
+  }
+
+  const uncheckedTodos = todos.filter((t) => !t.checked);
+  const nextTodo = uncheckedTodos[0] ?? null;
+  const nextTodoContext = nextTodo ? nextTodo.context : null;
+
+  const filteredSessionOrder = sessionOrder.filter((context) => {
+    const sessionTodos = bySession.get(context) ?? [];
+    if (todoFilter === "open") return sessionTodos.some((t) => !t.checked);
+    if (todoFilter === "done") return sessionTodos.some((t) => t.checked);
+    return true;
+  });
+
+  function getSessionTodos(context: string): Todo[] {
+    const sessionTodos = bySession.get(context) ?? [];
+    if (todoFilter === "open") return sessionTodos.filter((t) => !t.checked);
+    if (todoFilter === "done") return sessionTodos.filter((t) => t.checked);
+    return sessionTodos;
+  }
+
+  function sessionTitle(context: string): string {
+    const sessionTodos = bySession.get(context) ?? [];
+    const open = sessionTodos.filter((t) => !t.checked).length;
+    const done = sessionTodos.filter((t) => t.checked).length;
+    const total = sessionTodos.length;
+    if (total === 0) return context;
+    if (done === 0) return `${context} (${open})`;
+    if (open === 0) return `${context} (${done} done)`;
+    return `${context} (${open}/${total})`;
+  }
+
+  async function handleToggle(todo: Todo) {
+    if (!notesPath) return;
+    try {
+      await toggleTodoInFile(notesPath, todo);
+      await mutate();
+      await showToast({
+        style: Toast.Style.Success,
+        title: todo.checked ? "Unchecked" : "Done",
+        message: todo.text.slice(0, 50) + (todo.text.length > 50 ? "…" : ""),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      await showToast({ style: Toast.Style.Failure, title: "Error", message: msg });
+    }
+  }
+
+  async function handleMarkAllInSessionDone(context: string) {
+    if (!notesPath) return;
+    const sessionTodos = bySession.get(context) ?? [];
+    const unchecked = sessionTodos.filter((t) => !t.checked);
+    if (unchecked.length === 0) return;
+    try {
+      await toggleAllTodosInFile(notesPath, unchecked);
+      await mutate();
+      await showToast({
+        style: Toast.Style.Success,
+        title: "Marked done",
+        message: `${unchecked.length} task${unchecked.length === 1 ? "" : "s"} in session`,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      await showToast({ style: Toast.Style.Failure, title: "Error", message: msg });
+    }
+  }
+
+  async function onOpenProject() {
+    await recordRecentProject(projectKey(basePath, projectName));
+  }
+
+  const hasSrc = hasSrcDir(projectPath);
+  const targetPath = notesPath ?? getNotesPath(projectPath);
+
+  return (
+    <List
+      navigationTitle={projectName}
+      isLoading={isLoading}
+      searchBarPlaceholder="Search tasks…"
+      searchBarAccessory={
+        <List.Dropdown
+          tooltip="View"
+          value={viewMode}
+          onChange={(v) => setViewMode(v as TodoViewMode)}
+        >
+          <List.Dropdown.Item value="next" title="Next up" icon={Icon.ArrowRightCircleFilled} />
+          <List.Dropdown.Item value="all" title="All tasks" icon={Icon.List} />
+        </List.Dropdown>
+      }
+      actions={
+        <ActionPanel>
+          <Action title="Refresh" onAction={revalidate} shortcut={{ modifiers: ["cmd"], key: "r" }} />
+          {notes && (
+            <Action.Push
+              title="Add Task"
+              target={
+                <AddTodoForm
+                  projectName={projectName}
+                  basePath={basePath}
+                  onSuccess={mutate}
+                />
+              }
+            />
+          )}
+        </ActionPanel>
+      }
+    >
+      {todos.length === 0 ? (
+        <List.EmptyView
+          title={notes ? "No tasks" : "No notes file"}
+          description={
+            notes
+              ? "Add - [ ] task items in your session notes"
+              : "Create a notes file in the project docs folder"
+          }
+          actions={
+            <ActionPanel>
+              <Action
+                title="Create Notes File"
+                onAction={async () => {
+                  try {
+                    await runPmWithPrefs(prefs, ["notes", "create", projectName]);
+                    await showToast({ style: Toast.Style.Success, title: "Notes created" });
+                    await mutate();
+                  } catch (err) {
+                    const msg = err instanceof Error ? err.message : String(err);
+                    await showToast({ style: Toast.Style.Failure, title: "Error", message: msg });
+                  }
+                }}
+              />
+              <Action
+                title="Open in Finder"
+                onAction={async () => {
+                  await onOpenProject();
+                  open(projectPath);
+                }}
+              />
+              <Action.Push
+                title="Add Session Note"
+                target={<AddSessionNoteForm projectName={projectName} />}
+              />
+              {notes && (
+                <Action.Push
+                  title="Add Task"
+                  target={
+                    <AddTodoForm
+                      projectName={projectName}
+                      basePath={basePath}
+                      onSuccess={mutate}
+                    />
+                  }
+                />
+              )}
+            </ActionPanel>
+          }
+        />
+      ) : viewMode === "next" && nextTodo ? (
+        <List.Section title="Next up">
+          <List.Item
+            key={`${nextTodoContext}-${nextTodo.rawLine}`}
+            icon={Icon.ArrowRightCircleFilled}
+            title={nextTodo.text}
+            subtitle={nextTodoContext ?? undefined}
+            actions={
+              <ActionPanel>
+                <Action
+                  title="Mark Done"
+                  onAction={() => handleToggle(nextTodo)}
+                  shortcut={{ modifiers: ["cmd"], key: "t" }}
+                />
+                {nextTodoContext && (bySession.get(nextTodoContext) ?? []).some((t) => !t.checked) && (
+                  <Action
+                    title="Mark All in Session Done"
+                    onAction={() => handleMarkAllInSessionDone(nextTodoContext)}
+                  />
+                )}
+                <Action.CopyToClipboard content={nextTodo.text} title="Copy Task" />
+              </ActionPanel>
+            }
+          />
+        </List.Section>
+      ) : viewMode === "next" && uncheckedTodos.length === 0 ? (
+        <List.Section title="Next up">
+          <List.Item
+            icon={Icon.CheckCircle}
+            title="All done"
+            subtitle={`${todos.filter((t) => t.checked).length} completed`}
+          />
+        </List.Section>
+      ) : (
+        <>
+          {filteredSessionOrder.map((context) => (
+            <List.Section key={context} title={sessionTitle(context)}>
+              {getSessionTodos(context).map((todo, i) => (
+                <List.Item
+                  key={`${context}-${i}-${todo.rawLine}`}
+                  icon={todo.checked ? Icon.CheckCircle : Icon.ArrowRightCircleFilled}
+                  title={todo.text}
+                  accessoryTitle={todo.checked ? "done" : undefined}
+                  actions={
+                    <ActionPanel>
+                      <Action
+                        title={todo.checked ? "Mark Undone" : "Mark Done"}
+                        onAction={() => handleToggle(todo)}
+                        shortcut={{ modifiers: ["cmd"], key: "t" }}
+                      />
+                      {(bySession.get(context) ?? []).some((t) => !t.checked) && (
+                        <Action
+                          title="Mark All in Session Done"
+                          onAction={() => handleMarkAllInSessionDone(context)}
+                        />
+                      )}
+                      <Action.CopyToClipboard content={todo.text} title="Copy Task" />
+                    </ActionPanel>
+                  }
+                />
+              ))}
+            </List.Section>
+          ))}
+        </>
+      )}
+      {notes && notesPath && (
+        <List.Section title="Notes">
+          <List.Item
+            title="Edit Summary"
+            icon={Icon.Document}
+            subtitle={truncateSubtitle(notes.summary)}
+            detail={sectionDetail(notes.summary, "No summary yet.")}
+            actions={
+              <ActionPanel>
+                <Action.Push
+                  title="Edit Summary"
+                  target={
+                    <EditNotesSectionForm
+                      notesPath={notesPath}
+                      initialValue={notes.summary}
+                      field="summary"
+                      label="Summary"
+                      submitTitle="Save Summary"
+                      onSuccess={mutate}
+                    />
+                  }
+                />
+              </ActionPanel>
+            }
+          />
+          <List.Item
+            title="Edit Problem"
+            icon={Icon.QuestionMarkCircle}
+            subtitle={truncateSubtitle(notes.problem)}
+            detail={sectionDetail(notes.problem, "No problem statement yet.")}
+            actions={
+              <ActionPanel>
+                <Action.Push
+                  title="Edit Problem"
+                  target={
+                    <EditNotesSectionForm
+                      notesPath={notesPath}
+                      initialValue={notes.problem}
+                      field="problem"
+                      label="Problem"
+                      submitTitle="Save Problem"
+                      onSuccess={mutate}
+                    />
+                  }
+                />
+              </ActionPanel>
+            }
+          />
+          <List.Item
+            title="Edit Goals"
+            icon={Icon.Target}
+            subtitle={truncateSubtitle(notes.goals.filter(Boolean).join(", "))}
+            detail={sectionDetail(
+              notes.goals.filter(Boolean).map((g, i) => `${i + 1}. ${g}`).join("\n"),
+              "No goals yet."
+            )}
+            actions={
+              <ActionPanel>
+                <Action.Push
+                  title="Edit Goals"
+                  target={
+                    <EditGoalsForm
+                      notesPath={notesPath}
+                      initialGoals={notes.goals}
+                      onSuccess={mutate}
+                    />
+                  }
+                />
+              </ActionPanel>
+            }
+          />
+          <List.Item
+            title="Edit Approach"
+            icon={Icon.List}
+            subtitle={truncateSubtitle(notes.approach)}
+            detail={sectionDetail(notes.approach, "No approach yet.")}
+            actions={
+              <ActionPanel>
+                <Action.Push
+                  title="Edit Approach"
+                  target={
+                    <EditNotesSectionForm
+                      notesPath={notesPath}
+                      initialValue={notes.approach}
+                      field="approach"
+                      label="Approach"
+                      submitTitle="Save Approach"
+                      onSuccess={mutate}
+                    />
+                  }
+                />
+              </ActionPanel>
+            }
+          />
+          <List.Item
+            title="Add Link"
+            icon={Icon.Link}
+            subtitle={notes.links.filter((l) => l.label || l.url).length + " links"}
+            detail={sectionDetail(
+              notes.links
+                .filter((l) => l.label || l.url)
+                .map((l) => (l.label && l.url ? `- [${l.label}](${l.url})` : l.url ? `- ${l.url}` : ""))
+                .filter(Boolean)
+                .join("\n"),
+              "No links yet."
+            )}
+            actions={
+              <ActionPanel>
+                <Action.Push
+                  title="Add Link"
+                  target={
+                    <AddLinkForm notesPath={notesPath} onSuccess={mutate} />
+                  }
+                />
+              </ActionPanel>
+            }
+          />
+          <List.Item
+            title="Edit Learnings"
+            icon={Icon.LightBulb}
+            subtitle={truncateSubtitle(notes.learnings.filter(Boolean).join(", "))}
+            detail={sectionDetail(
+              notes.learnings.filter(Boolean).map((l) => `- ${l}`).join("\n"),
+              "No learnings yet."
+            )}
+            actions={
+              <ActionPanel>
+                <Action.Push
+                  title="Edit Learnings"
+                  target={
+                    <EditLearningsForm
+                      notesPath={notesPath}
+                      initialLearnings={notes.learnings}
+                      onSuccess={mutate}
+                    />
+                  }
+                />
+              </ActionPanel>
+            }
+          />
+        </List.Section>
+      )}
+      <List.Section title="Actions">
+        <List.Item
+          title="Open in Finder"
+          icon="folder"
+          detail={sectionDetail(`Open the project folder in Finder.\n\n\`${projectPath}\``, "Project path unavailable")}
+          actions={
+            <ActionPanel>
+              <Action
+                title="Open in Finder"
+                onAction={async () => {
+                  await onOpenProject();
+                  open(projectPath);
+                }}
+              />
+            </ActionPanel>
+          }
+        />
+        {hasSrc && (
+          <List.Item
+            title="Open in Cursor"
+            icon="terminal"
+            detail={sectionDetail(`Open the project in Cursor.\n\n\`${projectPath}\``, "Project path unavailable")}
+            actions={
+              <ActionPanel>
+                <Action
+                  title="Open in Cursor"
+                  onAction={async () => {
+                    await onOpenProject();
+                    open(projectPath, "Cursor");
+                  }}
+                />
+              </ActionPanel>
+            }
+          />
+        )}
+        <List.Item
+          title="Open in Obsidian"
+          icon="document"
+          detail={sectionDetail(
+            `Open notes in Obsidian.\n\n\`${targetPath}\``,
+            "Notes path unavailable"
+          )}
+          actions={
+            <ActionPanel>
+              <Action
+                title="Open in Obsidian"
+                onAction={async () => {
+                  await onOpenProject();
+                  const session = notes
+                    ? await ensureTodaySession(projectName, notes, prefs)
+                    : null;
+                  const opts = buildObsidianOptions(prefs, session);
+                  open(getObsidianUri(targetPath, opts));
+                }}
+              />
+            </ActionPanel>
+          }
+        />
+        <List.Item
+          title="Set as Focused Project"
+          icon={Icon.Star}
+          detail={sectionDetail(
+            "Set this project as the focused project for quick access from the menu bar and View Focused Project.",
+            ""
+          )}
+          actions={
+            <ActionPanel>
+              <Action
+                title="Set as Focused Project"
+                onAction={async () => {
+                  await setFocusedProject(basePath, projectName);
+                  await showToast({ style: Toast.Style.Success, title: "Focused", message: projectName });
+                }}
+              />
+            </ActionPanel>
+          }
+        />
+        <List.Item
+          title="Add Session Note"
+          icon="plus"
+          detail={sectionDetail("Add a new session note to the project notes file.", "")}
+          actions={
+            <ActionPanel>
+              <Action.Push
+                title="Add Session Note"
+                target={<AddSessionNoteForm projectName={projectName} />}
+              />
+            </ActionPanel>
+          }
+        />
+        {notes && (
+          <List.Item
+            title="Add Task"
+            icon={Icon.ArrowRightCircleFilled}
+            detail={sectionDetail("Add a task to the current session in the project notes.", "")}
+            actions={
+              <ActionPanel>
+                <Action.Push
+                  title="Add Task"
+                  target={
+                    <AddTodoForm
+                      projectName={projectName}
+                      basePath={basePath}
+                      onSuccess={mutate}
+                    />
+                  }
+                />
+              </ActionPanel>
+            }
+          />
+        )}
+      </List.Section>
+    </List>
+  );
+}
