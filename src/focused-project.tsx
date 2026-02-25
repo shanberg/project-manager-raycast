@@ -16,8 +16,8 @@ import {
   parseTodos,
   resolveNotesPath,
   toggleTodoInFile,
-} from "@shanberg/project-manager/notes";
-import type { Todo } from "@shanberg/project-manager/notes";
+} from "@shanberg/project-schema/notes";
+import type { Todo } from "@shanberg/project-schema/notes";
 import {
   getFocusedProject,
   parseProjectKey,

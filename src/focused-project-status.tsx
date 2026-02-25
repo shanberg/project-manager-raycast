@@ -11,8 +11,8 @@ import {
   showHUD,
 } from "@raycast/api";
 import { useCachedPromise, getProgressIcon } from "@raycast/utils";
-import type { LinkEntry } from "@shanberg/project-manager/notes";
-import { parseNotes, parseTodos, resolveNotesPath } from "@shanberg/project-manager/notes";
+import type { LinkEntry } from "@shanberg/project-schema/notes";
+import { parseNotes, parseTodos, resolveNotesPath } from "@shanberg/project-schema/notes";
 import {
   getFocusedProject,
   parseProjectKey,

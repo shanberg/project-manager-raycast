@@ -1,5 +1,5 @@
 import { LocalStorage } from "@raycast/api";
-import type { Todo } from "@shanberg/project-manager/notes";
+import type { Todo } from "@shanberg/project-schema/notes";
 
 const KEY = "pm-undo-todo";
 
